@@ -61,6 +61,55 @@ function downloadBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = reader.result
+      if (typeof result !== 'string') {
+        reject(new Error('Could not read exported image'))
+        return
+      }
+      resolve(result.split(',')[1] ?? '')
+    }
+    reader.onerror = () => reject(new Error('Could not read exported image'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+/**
+ * Save/share the finished collage.
+ *
+ * On web/Tauri a blob `<a download>` works. Inside the Android Capacitor
+ * WebView it silently does nothing (no download listener), which made export
+ * appear to succeed while no file was saved — so on native platforms we write
+ * the file with the Filesystem plugin and hand it to the system share sheet,
+ * where the user can save it to Photos/Files or send it anywhere.
+ */
+async function saveCollageBlob(blob: Blob, name: string): Promise<'downloaded' | 'shared'> {
+  const { Capacitor } = await import('@capacitor/core')
+  if (!Capacitor.isNativePlatform()) {
+    downloadBlob(blob, name)
+    return 'downloaded'
+  }
+  const [{ Filesystem, Directory }, { Share }] = await Promise.all([
+    import('@capacitor/filesystem'),
+    import('@capacitor/share'),
+  ])
+  const written = await Filesystem.writeFile({
+    path: name,
+    data: await blobToBase64(blob),
+    directory: Directory.Cache,
+  })
+  await Share.share({
+    title: 'VibeFrames collage',
+    text: 'My collage made with VibeFrames',
+    url: written.uri,
+    dialogTitle: 'Save or share your collage',
+  })
+  return 'shared'
+}
+
 function panFromDrag(photo: PhotoItem, cell: CellRect, dx: number, dy: number, startPanX: number, startPanY: number) {
   const base = Math.max(cell.w / photo.width, cell.h / photo.height)
   const s = base * Math.max(1, photo.scale)
@@ -333,11 +382,13 @@ export default function App() {
       await renderCollage(canvas, photos, layout, settings, exportSize)
       const blob = await exporter.encode(canvas, settings.quality)
       const name = `vibeframes-collage-${exportSize}px.${exporter.ext}`
-      downloadBlob(blob, name)
+      const how = await saveCollageBlob(blob, name)
       canvas.width = 0
       canvas.height = 0
       notice(
-        `Exported ${name} (${formatBytes(blob.size)}) at ${dims.width}×${dims.height}${exportClamped ? ' — reduced from your selected size for this device’s memory' : ''}.`,
+        how === 'shared'
+          ? `Collage ready (${formatBytes(blob.size)}, ${dims.width}×${dims.height}) — in the share sheet choose Photos or Files to save ${name} on your phone.`
+          : `Exported ${name} (${formatBytes(blob.size)}) at ${dims.width}×${dims.height}${exportClamped ? ' — reduced from your selected size for this device’s memory' : ''}.`,
       )
     } catch (e) {
       console.error(e)
