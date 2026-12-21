@@ -77,28 +77,50 @@ function blobToBase64(blob: Blob): Promise<string> {
   })
 }
 
+type SaveOutcome =
+  | { mode: 'downloaded' }
+  | { mode: 'gallery'; location: string }
+  | { mode: 'shared' }
+
 /**
- * Save/share the finished collage.
+ * Save the finished collage.
  *
- * On web/Tauri a blob `<a download>` works. Inside the Android Capacitor
- * WebView it silently does nothing (no download listener), which made export
- * appear to succeed while no file was saved — so on native platforms we write
- * the file with the Filesystem plugin and hand it to the system share sheet,
- * where the user can save it to Photos/Files or send it anywhere.
+ * - Web/Tauri: blob `<a download>` works normally.
+ * - Android: a browser download does nothing inside the Capacitor WebView (and
+ *   the share sheet is missing a "save" target on some phones), so the image
+ *   is written straight into the gallery (Pictures/VibeFrames) through our
+ *   native SaveImage plugin. The share sheet stays as a fallback only.
  */
-async function saveCollageBlob(blob: Blob, name: string): Promise<'downloaded' | 'shared'> {
+async function saveCollageBlob(blob: Blob, name: string): Promise<SaveOutcome> {
   const { Capacitor } = await import('@capacitor/core')
   if (!Capacitor.isNativePlatform()) {
     downloadBlob(blob, name)
-    return 'downloaded'
+    return { mode: 'downloaded' }
   }
+  const data = await blobToBase64(blob)
+
+  if (Capacitor.getPlatform() === 'android') {
+    try {
+      const { SaveImage } = await import('./lib/nativeSave')
+      const saved = await SaveImage.saveImage({
+        filename: name,
+        data,
+        mimeType: blob.type || 'image/jpeg',
+      })
+      return { mode: 'gallery', location: saved.path }
+    } catch (err) {
+      // Fall through to the share sheet so the user still has a way to save.
+      console.warn('Gallery save failed; falling back to share sheet', err)
+    }
+  }
+
   const [{ Filesystem, Directory }, { Share }] = await Promise.all([
     import('@capacitor/filesystem'),
     import('@capacitor/share'),
   ])
   const written = await Filesystem.writeFile({
     path: name,
-    data: await blobToBase64(blob),
+    data,
     directory: Directory.Cache,
   })
   await Share.share({
@@ -107,7 +129,7 @@ async function saveCollageBlob(blob: Blob, name: string): Promise<'downloaded' |
     url: written.uri,
     dialogTitle: 'Save or share your collage',
   })
-  return 'shared'
+  return { mode: 'shared' }
 }
 
 function panFromDrag(photo: PhotoItem, cell: CellRect, dx: number, dy: number, startPanX: number, startPanY: number) {
@@ -382,17 +404,25 @@ export default function App() {
       await renderCollage(canvas, photos, layout, settings, exportSize)
       const blob = await exporter.encode(canvas, settings.quality)
       const name = `vibeframes-collage-${exportSize}px.${exporter.ext}`
-      const how = await saveCollageBlob(blob, name)
+      const outcome = await saveCollageBlob(blob, name)
       canvas.width = 0
       canvas.height = 0
+      const size = `${formatBytes(blob.size)}, ${dims.width}×${dims.height}`
       notice(
-        how === 'shared'
-          ? `Collage ready (${formatBytes(blob.size)}, ${dims.width}×${dims.height}) — in the share sheet choose Photos or Files to save ${name} on your phone.`
-          : `Exported ${name} (${formatBytes(blob.size)}) at ${dims.width}×${dims.height}${exportClamped ? ' — reduced from your selected size for this device’s memory' : ''}.`,
+        outcome.mode === 'gallery'
+          ? `Saved ${name} (${size}) to your Gallery → ${outcome.location}.`
+          : outcome.mode === 'shared'
+            ? `Collage ready (${size}) — in the share sheet choose Photos or Files to save ${name} on your phone.`
+            : `Exported ${name} (${size})${exportClamped ? ' — reduced from your selected size for this device’s memory' : ''}.`,
       )
     } catch (e) {
       console.error(e)
-      notice(`Export failed: ${e instanceof Error ? e.message : String(e)}. Try a smaller export size.`, true)
+      const msg = e instanceof Error ? e.message : String(e)
+      if (/cancel/i.test(msg)) {
+        notice('Sharing cancelled — the collage was not saved.')
+      } else {
+        notice(`Export failed: ${msg}. Try a smaller export size.`, true)
+      }
     } finally {
       setExporting(false)
     }
